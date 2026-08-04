@@ -207,10 +207,9 @@ export class GatewayClient extends EventEmitter {
       }
 
       this.heartbeatUnanswered += 1
+
       if (this.heartbeatUnanswered >= GatewayClient.HEARTBEAT_UNRESPONDED_LIMIT) {
-        this.lifecycle(
-          `[lifecycle] heartbeat unresponded ${this.heartbeatUnanswered}x — gateway may be wedged`
-        )
+        this.lifecycle(`[lifecycle] heartbeat unresponded ${this.heartbeatUnanswered}x — gateway may be wedged`)
         this.heartbeatUnanswered = 0
       }
 
@@ -219,9 +218,7 @@ export class GatewayClient extends EventEmitter {
           JSON.stringify({ id: `hb${++this.reqId}`, jsonrpc: '2.0', method: 'gateway.ping', params: {} }) + '\n'
         )
       } catch (err) {
-        this.lifecycle(
-          `[lifecycle] heartbeat write failed: ${err instanceof Error ? err.message : String(err)}`
-        )
+        this.lifecycle(`[lifecycle] heartbeat write failed: ${err instanceof Error ? err.message : String(err)}`)
         this.stopHeartbeat()
       }
     }, GatewayClient.HEARTBEAT_INTERVAL_MS)
