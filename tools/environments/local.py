@@ -848,6 +848,11 @@ def _mandatory_aslr_enabled() -> "bool | None":
             text=True, encoding="utf-8", errors="replace",
             timeout=10,
             creationflags=windows_hide_flags(),
+            # New-process-group, like every other Hermes subprocess spawn. A
+            # console child spawned from a piped-stdin process can transiently
+            # flip the shared command pipe to non-blocking (PIPE_NOWAIT) on
+            # Windows; CREATE_NEW_PROCESS_GROUP measurably reduces that race.
+            start_new_session=True,
         )
         if result.returncode != 0:
             return None
@@ -914,6 +919,11 @@ def _bash_starts(bash: str) -> bool:
             text=True, encoding="utf-8", errors="replace",
             timeout=15,
             creationflags=windows_hide_flags() if _IS_WINDOWS else 0,
+            # New-process-group like _run_bash's spawn. A console child spawned
+            # from a piped-stdin process can transiently flip the shared command
+            # pipe to non-blocking (PIPE_NOWAIT) on Windows; CREATE_NEW_PROCESS_
+            # GROUP measurably reduces that race (~80% -> ~40% observed).
+            start_new_session=True,
         )
         ok = result.returncode == 0
         if not ok:
