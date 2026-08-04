@@ -864,6 +864,17 @@ export function useMainApp(gw: GatewayClient) {
     }
   }, [gw, sys])
 
+  // Consume the crash-recovery target the moment a live session is confirmed
+  // (resume/forge RPC landed, sid back in uiState). Not at gateway.ready: the
+  // resume RPC is async, and if the gateway dies again mid-resume (sid still
+  // null here) the ref must survive so the exit handler can retry the SAME
+  // session instead of falling into "error: gateway exited".
+  useEffect(() => {
+    if (ui.sid) {
+      recoverSidRef.current = null
+    }
+  }, [ui.sid])
+
   useLongRunToolCharms()
 
   const slash = useMemo(

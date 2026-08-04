@@ -427,6 +427,104 @@ def ensure_mcp_discovery_started() -> None:
         )
 
 
+# Exit code used when stdin EOF arrives while a session turn is still active.
+# Distinct from 0 (clean idle EOF) so the TUI parent log can tell "gateway
+# closed by parent mid-turn" apart from a normal idle shutdown.  The TUI
+# recovery logic does not branch on the exit code, so changing it is safe.
+_EOF_MID_TURN_CODE = 78
+
+
+def _has_active_turn() -> bool:
+    """Return True when any TUI session has a running agent or a pending turn."""
+    try:
+        with server._sessions_lock:
+            sids = list(server._sessions)
+        for sid in sids:
+            session = server._sessions.get(sid)
+            if not session:
+                continue
+            if session.get("running"):
+                return True
+            try:
+                if server._session_pending_kind(sid):
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
+
+
+def _log_stdin_eof_context() -> None:
+    """Record live-session + parent-aliveness detail at a genuine stdin EOF.
+
+    A bare ``stdin EOF (peer closed)`` breadcrumb only means the parent closed
+    the write end.  On Windows there is no ``fcntl`` to distinguish a spurious
+    EOF, so every EOF is reported as genuine — which makes a mid-turn pipe
+    close look like a normal idle shutdown.  This trail records the live
+    session state and whether the parent process is still around, so an
+    anomalous mid-turn EOF (parent alive but pipe gone) is attributable
+    instead of silent (same class as the voice-mode phantom crashes).
+    """
+    try:
+        lines: list[str] = []
+        try:
+            ppid = os.getppid()
+            lines.append(f"parent_pid={ppid}")
+            lines.append("parent_alive=" + ("yes" if ppid not in (0, 1) else "no"))
+        except Exception as exc:
+            lines.append(f"getppid failed: {exc}")
+
+        try:
+            with server._sessions_lock:
+                sids = list(server._sessions)
+            if not sids:
+                lines.append("sessions=none")
+            for sid in sids:
+                session = server._sessions.get(sid)
+                running = bool(session and session.get("running"))
+                pending = ""
+                if session is not None:
+                    try:
+                        pending = server._session_pending_kind(sid)
+                    except Exception:
+                        pending = "?"
+                lines.append(f"session={sid} running={running} pending={pending!r}")
+        except Exception as exc:
+            lines.append(f"sessions inspect failed: {exc}")
+
+        _log_exit(f"stdin EOF with live context: {'; '.join(lines)}")
+    except Exception:
+        pass
+
+
+# Bounded retries for the Windows spurious-EOF recovery below.  A genuinely
+# closed pipe returns EOF again immediately on the re-opened stream, so a few
+# attempts cover the parent-alive-but-pipe-dead case without a tight loop.
+_MAX_STDIN_REOPEN = 3
+
+
+def _parent_alive() -> bool:
+    try:
+        return os.getppid() not in (0, 1)
+    except Exception:
+        return False
+
+
+def _reopen_stdin():
+    """Return a fresh text stream on fd 0 (Windows spurious-EOF recovery).
+
+    ``readline()`` returning ``''`` does not always mean the parent closed the
+    command pipe: on Windows a live mid-turn session can hit a read-state EOF
+    artifact while the parent (TUI) is still alive and the pipe is still
+    writable — its ``child stdin closed (parent side)`` breadcrumb fires only
+    AFTER our exit.  Re-opening fd 0 and continuing to read recovers the
+    session; a genuinely closed pipe returns EOF again at once.
+    """
+    fd = os.dup(0)
+    return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+
+
 def main():
     _install_sidecar_publisher()
 
@@ -455,15 +553,47 @@ def main():
     # Live-apply skins Hermes activates mid-conversation.
     server._ensure_skin_watcher()
 
+    stdin_stream = sys.stdin
+    _stdin_reopens = 0
+
     while True:
-        raw = sys.stdin.readline()
+        raw = stdin_stream.readline()
         if not raw:
             # Stdin fell through — check if spurious (O_NONBLOCK flip by a
             # child on the shared open file description) or genuine EOF.
             if not handle_spurious_eof(_recovery_times, _log_exit):
+                # On Windows this EOF is ambiguous: the parent demonstrably did
+                # NOT close the pipe in the mid-turn crash class (its stdin-close
+                # breadcrumb fires AFTER our exit), yet readline() still hit EOF.
+                # When the parent is alive, treat it as a read-state artifact and
+                # recover by re-opening fd 0 — a genuinely closed pipe returns EOF
+                # again immediately, so this is bounded by _MAX_STDIN_REOPEN.  On
+                # POSIX handle_spurious_eof already tells the two apart.
+                _log_stdin_eof_context()
+                if (
+                    sys.platform.startswith("win")
+                    and _parent_alive()
+                    and _stdin_reopens < _MAX_STDIN_REOPEN
+                ):
+                    _stdin_reopens += 1
+                    try:
+                        stdin_stream = _reopen_stdin()
+                    except Exception:
+                        break
+                    continue
+                # Genuine EOF.  If the parent is still alive but closed the
+                # command pipe while a turn is in flight, that is an anomalous
+                # mid-turn exit — log the live context and exit with a
+                # distinctive code instead of a clean 0 so the TUI parent log
+                # can tell it apart from a normal idle shutdown.  The atexit
+                # handler (_shutdown_sessions) still runs on this path, so the
+                # active session is persisted before the process is gone.
+                if _has_active_turn():
+                    sys.exit(_EOF_MID_TURN_CODE)
                 break
             continue
 
+        _stdin_reopens = 0
         line = raw.strip()
         if not line:
             continue

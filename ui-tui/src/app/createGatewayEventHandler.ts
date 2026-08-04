@@ -657,7 +657,12 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
     const recoverSid = recoverSidRef?.current
 
     if (recoverSidRef && recoverSid) {
-      recoverSidRef.current = null
+      // Deliberately NOT clearing the ref here: the resume RPC below is async,
+      // and a second gateway death while it is in flight (sid still null in
+      // uiState) must still recover the SAME session instead of falling into
+      // "error: gateway exited". The ref is consumed (set to null) the moment a
+      // live sid is confirmed in uiState — useMainApp watches ui.sid for that —
+      // so a later ordinary restart still forges/resumes per config.
       resumeById(recoverSid)
       // After resumeById: it synchronously sets status to 'resuming…' on entry,
       // so override it here to keep the distinct "recovering" label visible for

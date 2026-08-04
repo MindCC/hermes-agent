@@ -1866,6 +1866,19 @@ def method(name: str):
     return dec
 
 
+@method("gateway.ping")
+def _(rid, params: dict) -> dict:
+    """Trivial liveness probe used by the TUI parent's heartbeat.
+
+    The parent writes a `gateway.ping` every HEARTBEAT_INTERVAL_MS so the
+    gateway's command pipe stays continuously exercised (reducing the chance of
+    a Windows idle pipe getting closed) and so a wedged gateway / silently
+    dead pipe surfaces in the parent's lifecycle log instead of passing
+    unnoticed until the next prompt.
+    """
+    return _ok(rid, {"ok": True})
+
+
 def _normalize_request(req: Any) -> tuple[Any, str, dict] | dict:
     """Validate a JSON-RPC request enough for safe local dispatch."""
     if not isinstance(req, dict):

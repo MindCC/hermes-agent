@@ -967,7 +967,7 @@ describe('createGatewayEventHandler', () => {
     expect(resumeById).not.toHaveBeenCalled()
   })
 
-  it('on gateway.ready after a crash, resumes the recovered session once and skips forge', async () => {
+  it('on gateway.ready after a crash, resumes the recovered session and skips forge', async () => {
     const appended: Msg[] = []
     const newSession = vi.fn()
     const resumeById = vi.fn()
@@ -986,9 +986,12 @@ describe('createGatewayEventHandler', () => {
 
     await vi.waitFor(() => expect(resumeById).toHaveBeenCalledWith('sess-crashed'))
     expect(newSession).not.toHaveBeenCalled()
-    // One-shot: the ref is consumed so a later ordinary restart forges/resumes
-    // per config instead of re-resuming the recovered session.
-    expect(ctx.session.recoverSidRef.current).toBeNull()
+    // The ref is NOT consumed at gateway.ready: the resume RPC is async and a
+    // second gateway death while it is in flight (sid still null in uiState)
+    // must still recover the same session. It is consumed in useMainApp once a
+    // live sid is confirmed, so a later ordinary restart forges/resumes per
+    // config instead of re-resuming the recovered session.
+    expect(ctx.session.recoverSidRef.current).toBe('sess-crashed')
     expect(getUiState().status).toBe('recovering session…')
   })
 

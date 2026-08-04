@@ -149,6 +149,15 @@ export class GatewayClient extends EventEmitter {
   private drainGeneration = 0
   private stdoutRl: ReturnType<typeof createInterface> | null = null
   private stderrRl: ReturnType<typeof createInterface> | null = null
+  // Periodic `gateway.ping` on the child's command pipe. Keeps the pipe
+  // continuously exercised (a Windows idle pipe is more likely to be closed
+  // out from under us) and makes a wedged gateway / silently dead pipe show
+  // up in the lifecycle log instead of passing unnoticed until the next
+  // prompt. See the mid-turn stdin-EOF crash class this guards.
+  private static readonly HEARTBEAT_INTERVAL_MS = 30_000
+  private static readonly HEARTBEAT_UNRESPONDED_LIMIT = 3
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private heartbeatUnanswered = 0
 
   constructor() {
     super()
@@ -160,6 +169,7 @@ export class GatewayClient extends EventEmitter {
   private publish(ev: GatewayEvent) {
     if (ev.type === 'gateway.ready') {
       this.ready = true
+      this.startHeartbeat()
 
       if (this.readyTimer) {
         clearTimeout(this.readyTimer)
@@ -179,6 +189,52 @@ export class GatewayClient extends EventEmitter {
       clearTimeout(this.readyTimer)
       this.readyTimer = null
     }
+  }
+
+  private startHeartbeat() {
+    this.stopHeartbeat()
+    this.heartbeatUnanswered = 0
+    this.heartbeatTimer = setInterval(() => {
+      const proc = this.proc
+
+      // Child already gone — the exit handler owns teardown/recovery. Never
+      // spawn a fresh gateway from the heartbeat path (that would fight the
+      // recovery budget).
+      if (!proc?.stdin || proc.killed || proc.exitCode !== null) {
+        this.stopHeartbeat()
+
+        return
+      }
+
+      this.heartbeatUnanswered += 1
+      if (this.heartbeatUnanswered >= GatewayClient.HEARTBEAT_UNRESPONDED_LIMIT) {
+        this.lifecycle(
+          `[lifecycle] heartbeat unresponded ${this.heartbeatUnanswered}x — gateway may be wedged`
+        )
+        this.heartbeatUnanswered = 0
+      }
+
+      try {
+        proc.stdin.write(
+          JSON.stringify({ id: `hb${++this.reqId}`, jsonrpc: '2.0', method: 'gateway.ping', params: {} }) + '\n'
+        )
+      } catch (err) {
+        this.lifecycle(
+          `[lifecycle] heartbeat write failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+        this.stopHeartbeat()
+      }
+    }, GatewayClient.HEARTBEAT_INTERVAL_MS)
+    this.heartbeatTimer.unref?.()
+  }
+
+  private stopHeartbeat() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+
+    this.heartbeatUnanswered = 0
   }
 
   private closeSidecarSocket() {
@@ -228,6 +284,7 @@ export class GatewayClient extends EventEmitter {
     this.stderrRl?.close()
     this.stdoutRl = null
     this.stderrRl = null
+    this.stopHeartbeat()
     this.clearReadyTimer()
   }
 
@@ -253,6 +310,7 @@ export class GatewayClient extends EventEmitter {
   }
 
   private handleTransportExit(code: null | number, reason?: string) {
+    this.stopHeartbeat()
     this.clearReadyTimer()
     this.closeSidecarSocket()
     this.lifecycle(`[lifecycle] transport exit code=${code ?? 'null'} reason=${reason ?? 'none'}`)
@@ -378,6 +436,17 @@ export class GatewayClient extends EventEmitter {
 
       this.pushLog(line)
       this.publish({ type: 'gateway.stderr', payload: { line } })
+    })
+
+    // Parent-side breadcrumb for WHY the gateway's command pipe went away.
+    // The gateway logs its own `stdin EOF` on the child side; without this the
+    // parent log can't tell "parent closed the pipe" from "parent exited" —
+    // the exact missing diagnostic for the mid-turn EOF crash class.
+    this.proc.stdin?.on('close', () => {
+      this.lifecycle(`[lifecycle] child stdin closed (parent side)`)
+    })
+    this.proc.stdin?.on('error', err => {
+      this.lifecycle(`[lifecycle] child stdin error: ${err.message}`)
     })
 
     const ownedProc = this.proc
@@ -549,6 +618,14 @@ export class GatewayClient extends EventEmitter {
 
   private dispatch(msg: Record<string, unknown>) {
     const id = msg.id as string | undefined
+
+    // Heartbeat responses arrive as bare `{id: "hbN", result: {...}}` frames
+    // (no method) that never enter `pending`. Clear the liveness counter so a
+    // live gateway doesn't trip the unresponded-heartbeat breadcrumb.
+    if (typeof id === 'string' && id.startsWith('hb') && !msg.method) {
+      this.heartbeatUnanswered = 0
+    }
+
     const p = id ? this.pending.get(id) : undefined
 
     if (p) {
