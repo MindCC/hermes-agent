@@ -498,31 +498,37 @@ def _log_stdin_eof_context() -> None:
         pass
 
 
-# Bounded retries for the Windows spurious-EOF recovery below.  A genuinely
-# closed pipe returns EOF again immediately on the re-opened stream, so a few
-# attempts cover the parent-alive-but-pipe-dead case without a tight loop.
-_MAX_STDIN_REOPEN = 3
+# Windows stdin EOF is ambiguous: a terminal-tool subprocess (the login shell's
+# bootstrap, e.g. ``npx claude-mem``) can set the shared command pipe to
+# non-blocking (PIPE_NOWAIT) for a moment, and ``sys.stdin.readline()`` then
+# returns ``''`` while idle even though the parent (TUI) is alive and the pipe
+# is usable — a mid-turn false EOF.  Restoring blocking and resuming is the
+# Windows analogue of handle_spurious_eof's POSIX O_NONBLOCK recovery, and is
+# rate-limited the same way so a genuinely closed pipe eventually gives up
+# instead of spinning (a closed pipe returns ``''`` instantly, so retries are
+# near-free).
+_WINDOWS_STDIN_RECOVERY_LIMIT = 10
+_windows_stdin_recovery_times: list[float] = []
 
 
-def _parent_alive() -> bool:
+def _windows_recover_stdin_eof() -> bool:
+    """Restore blocking on fd 0 after a Windows PIPE_NOWAIT false EOF.
+
+    Returns True when the EOF should be treated as spurious (blocking was
+    restored and we should keep reading); False when the recovery budget is
+    exhausted (treat as genuine EOF).
+    """
+    now = time.time()
+    recent = [t for t in _windows_stdin_recovery_times if t > now - 60]
+    if len(recent) >= _WINDOWS_STDIN_RECOVERY_LIMIT:
+        return False
     try:
-        return os.getppid() not in (0, 1)
+        os.set_blocking(0, True)
     except Exception:
         return False
-
-
-def _reopen_stdin():
-    """Return a fresh text stream on fd 0 (Windows spurious-EOF recovery).
-
-    ``readline()`` returning ``''`` does not always mean the parent closed the
-    command pipe: on Windows a live mid-turn session can hit a read-state EOF
-    artifact while the parent (TUI) is still alive and the pipe is still
-    writable — its ``child stdin closed (parent side)`` breadcrumb fires only
-    AFTER our exit.  Re-opening fd 0 and continuing to read recovers the
-    session; a genuinely closed pipe returns EOF again at once.
-    """
-    fd = os.dup(0)
-    return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+    recent.append(now)
+    _windows_stdin_recovery_times[:] = recent
+    return True
 
 
 def main():
@@ -564,33 +570,21 @@ def main():
     except Exception:
         logger.debug("picker cache prewarm (tui) failed to start", exc_info=True)
 
-    stdin_stream = sys.stdin
-    _stdin_reopens = 0
-
     while True:
-        raw = stdin_stream.readline()
+        raw = sys.stdin.readline()
         if not raw:
             # Stdin fell through — check if spurious (O_NONBLOCK flip by a
             # child on the shared open file description) or genuine EOF.
             if not handle_spurious_eof(_recovery_times, _log_exit):
-                # On Windows this EOF is ambiguous: the parent demonstrably did
-                # NOT close the pipe in the mid-turn crash class (its stdin-close
-                # breadcrumb fires AFTER our exit), yet readline() still hit EOF.
-                # When the parent is alive, treat it as a read-state artifact and
-                # recover by re-opening fd 0 — a genuinely closed pipe returns EOF
-                # again immediately, so this is bounded by _MAX_STDIN_REOPEN.  On
-                # POSIX handle_spurious_eof already tells the two apart.
                 _log_stdin_eof_context()
-                if (
-                    sys.platform.startswith("win")
-                    and _parent_alive()
-                    and _stdin_reopens < _MAX_STDIN_REOPEN
-                ):
-                    _stdin_reopens += 1
-                    try:
-                        stdin_stream = _reopen_stdin()
-                    except Exception:
-                        break
+                # On Windows there is no fcntl, so handle_spurious_eof reports
+                # every EOF as genuine. A transient PIPE_NOWAIT flip (the
+                # terminal-tool login shell sets the shared pipe non-blocking
+                # during env creation) makes readline() return '' while idle
+                # even though the parent is alive and the pipe is usable — a
+                # mid-turn false EOF. Restore blocking and continue, the same
+                # way the POSIX O_NONBLOCK recovery does.
+                if sys.platform.startswith("win") and _windows_recover_stdin_eof():
                     continue
                 # Genuine EOF.  If the parent is still alive but closed the
                 # command pipe while a turn is in flight, that is an anomalous
@@ -604,7 +598,6 @@ def main():
                 break
             continue
 
-        _stdin_reopens = 0
         line = raw.strip()
         if not line:
             continue
